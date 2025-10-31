@@ -1,0 +1,305 @@
+import React, { useEffect, useState } from "react";
+
+/**
+ * KUB Lotto Web (single-file React component)
+ * - Tailwind CSS expected (no import needed in canvas preview)
+ * - Connects to user's wallet (MetaMask / compatible)
+ * - Shows native KUB balance and ERC20 balances for configurable tokens (KKUB, THBK)
+ * - Provides a simple "prepare purchase" UI for Thai government lottery tickets
+ * - Performs token transfer to a configured receiver address when user clicks "Pay"
+ *
+ * IMPORTANT (read before using):
+ * - This UI does NOT integrate with any official Thai Government lottery API.
+ *   To actually purchase a government lottery ticket you must use an authorized
+ *   vendor/API and comply with local law. This script only shows how to collect
+ *   crypto payment (KUB / ERC20) from a user's wallet and send tokens to a receiver address.
+ * - You MUST replace the placeholder contract addresses and receiver address with
+ *   the real addresses you control (or your payment-processor) before deploying.
+ * - Use at your own legal/compliance risk. The author of this code is NOT a lawyer.
+ */
+
+// Minimal ERC-20 ABI pieces we need
+const ERC20_ABI = [
+  // balanceOf
+  "function balanceOf(address owner) view returns (uint256)",
+  // decimals
+  "function decimals() view returns (uint8)",
+  // symbol
+  "function symbol() view returns (string)",
+  // transfer
+  "function transfer(address to, uint256 amount) returns (bool)"
+];
+
+// --- CONFIGURE THESE BEFORE DEPLOY ---
+const CONFIG = {
+  // Example token contract addresses — **REPLACE** with correct & verified addresses for KUB-chain tokens
+  // The KUB native token is not an ERC-20; for native transfers we use provider.sendTransaction
+  TOKENS: [
+    { key: "KKUB", address: "0x12a5A2f27bc1eA474518f41A829B60b945585c97" }, // example wrapped KUB (replace/verify)
+    { key: "THBK", address: "0xaf5186c1B621dfdBCD80d55bB0A83862FDf9c24A" } // example THBK (replace/verify)
+  ],
+  // Receiver address that will receive payments for lottery tickets
+  PAYMENT_RECEIVER: "0xYOUR_RECEIVER_ADDRESS_HERE",
+  // Network params for adding KUB Chain to MetaMask if needed (example placeholders)
+  NETWORK: {
+    chainIdHex: "0x4B5", // change to real chainId hex (example)
+    chainName: "KUB Chain Mainnet",
+    nativeCurrency: { name: "KUB", symbol: "KUB", decimals: 18 },
+    rpcUrls: ["https://rpc.kubchain.example"],
+    blockExplorerUrls: ["https://www.kubscan.com"]
+  }
+};
+
+export default function KubLottoWeb() {
+  const [provider, setProvider] = useState(null);
+  const [account, setAccount] = useState(null);
+  const [nativeBalance, setNativeBalance] = useState(null);
+  const [tokenBalances, setTokenBalances] = useState({});
+  const [tokensMeta, setTokensMeta] = useState({});
+  const [status, setStatus] = useState("");
+
+  // Lotto UI state
+  const [ticketNumber, setTicketNumber] = useState(123456); // 6-digit example
+  const [quantity, setQuantity] = useState(1);
+  const [pricePerTicket, setPricePerTicket] = useState(80); // price in THB units (for display)
+  const [payWith, setPayWith] = useState("KKUB"); // KKUB, THBK, or KUB(native)
+
+  useEffect(() => {
+    if (window.ethereum) {
+      setProvider(window.ethereum);
+      window.ethereum.on && window.ethereum.on("accountsChanged", (accounts) => {
+        if (accounts.length) setAccount(accounts[0]);
+        else setAccount(null);
+      });
+      window.ethereum.on && window.ethereum.on("chainChanged", () => window.location.reload());
+    } else {
+      setStatus("No web3 wallet detected. Please install MetaMask or a compatible wallet.");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (provider && account) fetchBalances();
+  }, [provider, account]);
+
+  async function connectWallet() {
+    try {
+      const accounts = await provider.request({ method: "eth_requestAccounts" });
+      setAccount(accounts[0]);
+      setStatus("Wallet connected: " + accounts[0]);
+    } catch (e) {
+      console.error(e);
+      setStatus("Connection rejected or failed.");
+    }
+  }
+
+  async function fetchBalances() {
+    try {
+      // use ethers.js-like calls via provider.request (we avoid adding external deps here)
+      // Get native balance
+      const balanceHex = await provider.request({ method: "eth_getBalance", params: [account, "latest"] });
+      const balanceBN = BigInt(balanceHex);
+      // convert to human readable (18 decimals assumed)
+      const human = Number(balanceBN) / 1e18;
+      setNativeBalance(human);
+
+      // For ERC20 balances, call balanceOf and decimals via eth_call
+      const metas = {};
+      const balances = {};
+      for (const t of CONFIG.TOKENS) {
+        try {
+          // get decimals
+          const decimalsData = await provider.request({
+            method: "eth_call",
+            params: [{ to: t.address, data: encodeFunctionCall("decimals()") }, "latest"]
+          });
+          const decimals = Number(hexToNumber(decimalsData));
+
+          const symbolData = await provider.request({
+            method: "eth_call",
+            params: [{ to: t.address, data: encodeFunctionCall("symbol()") }, "latest"]
+          });
+          const symbol = hexToUtf8(symbolData);
+
+          const balData = await provider.request({
+            method: "eth_call",
+            params: [{ to: t.address, data: encodeFunctionCall("balanceOf(address)", [account]) }, "latest"]
+          });
+          const bal = BigInt(hexToNumber(balData));
+          const humanBal = Number(bal) / Math.pow(10, decimals);
+
+          metas[t.key] = { address: t.address, decimals, symbol };
+          balances[t.key] = humanBal;
+        } catch (err) {
+          console.warn("ERC20 fetch failed for", t.address, err);
+          metas[t.key] = { address: t.address };
+          balances[t.key] = null;
+        }
+      }
+      setTokensMeta(metas);
+      setTokenBalances(balances);
+      setStatus("Balances updated.");
+    } catch (err) {
+      console.error(err);
+      setStatus("Failed to fetch balances: " + (err.message || err));
+    }
+  }
+
+  // Build a very small ABI encoder for trivial function calls (no external libs)
+  function encodeFunctionCall(signature, params = []) {
+    // support: decimals(), symbol(), balanceOf(address)
+    // Precomputed selectors for common signatures
+    const selectors = {
+      "decimals()": "0x313ce567",
+      "symbol()": "0x95d89b41",
+      "balanceOf(address)": "0x70a08231",
+      "transfer(address,uint256)": "0xa9059cbb"
+    };
+    const sel = selectors[signature];
+    if (!sel) return "0x";
+    if (signature === "decimals()" || signature === "symbol()") return sel;
+    if (signature === "balanceOf(address)") {
+      const addr = params[0].replace(/^0x/, "").padStart(64, "0");
+      return sel + addr;
+    }
+    if (signature === "transfer(address,uint256)") {
+      const to = params[0].replace(/^0x/, "").padStart(64, "0");
+      const amount = BigInt(params[1]).toString(16).padStart(64, "0");
+      return sel + to + amount;
+    }
+    return sel;
+  }
+
+  function hexToNumber(hex) {
+    if (!hex) return 0;
+    return BigInt(hex).toString();
+  }
+
+  function hexToUtf8(hex) {
+    if (!hex || hex === "0x") return "";
+    // remove 0x and trailing zeros
+    const cleaned = hex.replace(/^0x/, "");
+    let str = "";
+    for (let i = 0; i < cleaned.length; i += 2) {
+      const byte = parseInt(cleaned.substr(i, 2), 16);
+      if (byte === 0) break;
+      str += String.fromCharCode(byte);
+    }
+    return str;
+  }
+
+  function toWei(amount, decimals = 18) {
+    // amount is a decimal number (float or int)
+    const parts = amount.toString().split(".");
+    const whole = BigInt(parts[0] || "0");
+    const frac = (parts[1] || "").padEnd(decimals, "0").slice(0, decimals);
+    return whole * BigInt(10 ** decimals) + BigInt(frac || 0);
+  }
+
+  async function pay() {
+    if (!provider || !account) return setStatus("Please connect wallet first.");
+    const totalTHB = pricePerTicket * quantity;
+    setStatus(`Preparing payment: ${quantity} ticket(s) — total ${totalTHB} THB — paying with ${payWith}`);
+
+    try {
+      if (payWith === "KUB") {
+        // native transfer to receiver (value in wei)
+        // NOTE: you must decide mapping between THB price and KUB amount off-chain or via oracle
+        // Here we just ask for a manual input of KUB amount by converting with a placeholder rate.
+        const kubAmount = prompt("Enter amount of KUB to send for this purchase (e.g. 0.1):");
+        if (!kubAmount) return setStatus("Payment cancelled.");
+        const wei = '0x' + toWei(kubAmount, 18).toString(16);
+        const tx = await provider.request({
+          method: "eth_sendTransaction",
+          params: [{ from: account, to: CONFIG.PAYMENT_RECEIVER, value: wei }]
+        });
+        setStatus("Transaction submitted: " + tx);
+      } else {
+        const token = CONFIG.TOKENS.find(t => t.key === payWith);
+        if (!token) return setStatus("Token not configured.");
+        const meta = tokensMeta[payWith];
+        const decimals = (meta && meta.decimals) || 18;
+        // Convert price->token amount: here we prompt user or use a placeholder conversion
+        const tokenAmount = prompt(`Enter amount of ${payWith} to send for this purchase (e.g. 1.5):`);
+        if (!tokenAmount) return setStatus("Payment cancelled.");
+        const amountWei = toWei(tokenAmount, decimals).toString(16).padStart(64, "0");
+        const data = encodeFunctionCall("transfer(address,uint256)", [CONFIG.PAYMENT_RECEIVER, '0x' + BigInt('0x' + BigInt(toWei(tokenAmount, decimals)).toString(16)).toString(16)]);
+        // Construct raw transfer via eth_sendTransaction
+        const tx = await provider.request({
+          method: "eth_sendTransaction",
+          params: [{ from: account, to: token.address, data }]
+        });
+        setStatus("ERC20 transfer submitted: " + tx);
+      }
+    } catch (err) {
+      console.error(err);
+      setStatus("Payment failed: " + (err.message || err));
+    }
+  }
+
+  return (
+    <div className="max-w-3xl mx-auto p-6">
+      <h1 className="text-2xl font-bold mb-2">KUB Lottery — Web (ทดลอง)</h1>
+      <p className="mb-4 text-sm text-gray-600">เชื่อมต่อกระเป๋าเพื่อดูยอดเงินและจ่ายด้วย KUB / KKUB / THBK. <span className="font-semibold">โปรดอ่านข้อควรระวังก่อนใช้</span>.</p>
+
+      <div className="mb-4">
+        {!account ? (
+          <button className="px-4 py-2 rounded bg-blue-600 text-white" onClick={connectWallet}>Connect Wallet</button>
+        ) : (
+          <div>
+            <div className="text-sm">Account: <span className="font-mono">{account}</span></div>
+            <div className="text-sm">KUB (native) balance: {nativeBalance ?? "—"}</div>
+            <div className="text-sm">KKUB balance: {tokenBalances.KKUB ?? "—"}</div>
+            <div className="text-sm">THBK balance: {tokenBalances.THBK ?? "—"}</div>
+            <button className="mt-2 px-3 py-1 border rounded" onClick={fetchBalances}>Refresh balances</button>
+          </div>
+        )}
+      </div>
+
+      <div className="bg-white p-4 rounded shadow mb-4">
+        <h2 className="font-semibold mb-2">สั่งซื้อลอตเตอรี่ (ตัวอย่าง UI)</h2>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="text-sm">หมายเลข (6 หลัก)</label>
+          <input className="border rounded p-1" value={ticketNumber} onChange={e => setTicketNumber(e.target.value)} />
+
+          <label className="text-sm">จำนวน (ชุด)</label>
+          <input type="number" className="border rounded p-1" value={quantity} onChange={e => setQuantity(Number(e.target.value))} />
+
+          <label className="text-sm">ราคา/ชุด (THB)</label>
+          <input type="number" className="border rounded p-1" value={pricePerTicket} onChange={e => setPricePerTicket(Number(e.target.value))} />
+
+          <label className="text-sm">ชำระด้วย</label>
+          <select className="border rounded p-1" value={payWith} onChange={e => setPayWith(e.target.value)}>
+            <option value="KKUB">KKUB (token)</option>
+            <option value="THBK">THBK (token)</option>
+            <option value="KUB">KUB (native)</option>
+          </select>
+        </div>
+        <div className="mt-3">
+          <div className="text-sm">ยอดรวม: <strong>{pricePerTicket * quantity} THB</strong></div>
+          <div className="text-xs text-gray-500">หมายเหตุ: ต้องแปลง THB → สกุลเงินดิจิทัล (KUB/KKUB/THBK) โดยระบบรับชำระ (หรือตั้งอัตรา) ภายนอก</div>
+          <button className="mt-2 px-4 py-2 bg-green-600 text-white rounded" onClick={pay}>Pay / ส่งคำสั่งชำระ</button>
+        </div>
+      </div>
+
+      <div className="text-sm text-gray-600">Status: {status}</div>
+
+      <div className="mt-6 text-xs text-red-600">
+        <strong>ข้อควรระวังทางกฎหมายและความปลอดภัย:</strong>
+        <ul className="list-disc ml-5">
+          <li>โค้ดนี้เป็นเพียงตัวอย่างการรับชำระด้วยกระเป๋าเว็บ3 โปรดตรวจสอบข้อกฎหมายก่อนใช้งานจริง</li>
+          <li>อย่าเก็บคีย์ส่วนตัวในหน้าเว็บสาธารณะ และตรวจสอบที่อยู่รับเงินก่อนใช้งาน</li>
+          <li>การซื้อสลากกินแบ่งรัฐบาลต้องทำผ่านผู้ขายที่ได้รับอนุญาต หากต้องการเชื่อมต่อกับระบบจำหน่ายจริง ให้เตรียม API และสัญญาณยืนยันการชำระเงินชัดเจน</li>
+        </ul>
+      </div>
+
+      <div className="mt-6 text-xs text-gray-500">
+        <strong>README สั้น:</strong>
+        <ol className="list-decimal ml-5">
+          <li>แก้ CONFIG.TOKENS และ CONFIG.PAYMENT_RECEIVER ให้เป็นค่าจริง</li>
+          <li>ติดตั้งเป็นโปรเจค React (create-react-app / Vite) แล้ววาง component นี้เป็นหน้า App</li>
+          <li>เชื่อม Tailwind CSS ตามที่ต้องการ และ deploy บน GitHub Pages / Vercel / Netlify</li>
+        </ol>
+      </div>
+    </div>
+  );
+}
