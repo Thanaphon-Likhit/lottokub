@@ -1,305 +1,276 @@
-import React, { useEffect, useState } from "react";
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
 
-/**
- * KUB Lotto Web (single-file React component)
- * - Tailwind CSS expected (no import needed in canvas preview)
- * - Connects to user's wallet (MetaMask / compatible)
- * - Shows native KUB balance and ERC20 balances for configurable tokens (KKUB, THBK)
- * - Provides a simple "prepare purchase" UI for Thai government lottery tickets
- * - Performs token transfer to a configured receiver address when user clicks "Pay"
- *
- * IMPORTANT (read before using):
- * - This UI does NOT integrate with any official Thai Government lottery API.
- *   To actually purchase a government lottery ticket you must use an authorized
- *   vendor/API and comply with local law. This script only shows how to collect
- *   crypto payment (KUB / ERC20) from a user's wallet and send tokens to a receiver address.
- * - You MUST replace the placeholder contract addresses and receiver address with
- *   the real addresses you control (or your payment-processor) before deploying.
- * - Use at your own legal/compliance risk. The author of this code is NOT a lawyer.
- */
+/*
+ UltimateKUBToken.sol
+ - ERC20 full-feature token for KUB Chain
+ - Features:
+    * constructor(string name_, string symbol_, uint256 initialSupply_)
+    * ERC20, ERC20Permit, ERC20Votes, ERC20Snapshot, ERC20Burnable
+    * Pausable, Ownable, AccessControl
+    * Blacklist
+    * Anti-whale (basis points)
+    * Tax-on-transfer (feeBasisPoints) with split: burnBP + treasuryBP (both in basis points of fee)
+    * Exclude addresses from fee
+    * Roles: MINTER_ROLE, PAUSER_ROLE, SNAPSHOT_ROLE
+    * Owner convenience functions
+ - Decimals: 18
+*/
 
-// Minimal ERC-20 ABI pieces we need
-const ERC20_ABI = [
-  // balanceOf
-  "function balanceOf(address owner) view returns (uint256)",
-  // decimals
-  "function decimals() view returns (uint8)",
-  // symbol
-  "function symbol() view returns (string)",
-  // transfer
-  "function transfer(address to, uint256 amount) returns (bool)"
-];
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/token/ERC20/ERC20.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/token/ERC20/extensions/ERC20Burnable.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/token/ERC20/extensions/ERC20Snapshot.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/token/ERC20/extensions/draft-ERC20Permit.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/token/ERC20/extensions/ERC20Votes.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/security/Pausable.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/access/AccessControl.sol";
+import "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.9.5/contracts/access/Ownable.sol";
 
-// --- CONFIGURE THESE BEFORE DEPLOY ---
-const CONFIG = {
-  // Example token contract addresses — **REPLACE** with correct & verified addresses for KUB-chain tokens
-  // The KUB native token is not an ERC-20; for native transfers we use provider.sendTransaction
-  TOKENS: [
-    { key: "KKUB", address: "0x12a5A2f27bc1eA474518f41A829B60b945585c97" }, // example wrapped KUB (replace/verify)
-    { key: "THBK", address: "0xaf5186c1B621dfdBCD80d55bB0A83862FDf9c24A" } // example THBK (replace/verify)
-  ],
-  // Receiver address that will receive payments for lottery tickets
-  PAYMENT_RECEIVER: "0xYOUR_RECEIVER_ADDRESS_HERE",
-  // Network params for adding KUB Chain to MetaMask if needed (example placeholders)
-  NETWORK: {
-    chainIdHex: "0x4B5", // change to real chainId hex (example)
-    chainName: "KUB Chain Mainnet",
-    nativeCurrency: { name: "KUB", symbol: "KUB", decimals: 18 },
-    rpcUrls: ["https://rpc.kubchain.example"],
-    blockExplorerUrls: ["https://www.kubscan.com"]
-  }
-};
+contract UltimateKUBToken is
+    ERC20,
+    ERC20Burnable,
+    ERC20Snapshot,
+    ERC20Permit,
+    ERC20Votes,
+    Pausable,
+    AccessControl,
+    Ownable
+{
+    // Roles
+    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    bytes32 public constant SNAPSHOT_ROLE = keccak256("SNAPSHOT_ROLE");
 
-export default function KubLottoWeb() {
-  const [provider, setProvider] = useState(null);
-  const [account, setAccount] = useState(null);
-  const [nativeBalance, setNativeBalance] = useState(null);
-  const [tokenBalances, setTokenBalances] = useState({});
-  const [tokensMeta, setTokensMeta] = useState({});
-  const [status, setStatus] = useState("");
+    // Blacklist
+    mapping(address => bool) private _blacklisted;
 
-  // Lotto UI state
-  const [ticketNumber, setTicketNumber] = useState(123456); // 6-digit example
-  const [quantity, setQuantity] = useState(1);
-  const [pricePerTicket, setPricePerTicket] = useState(80); // price in THB units (for display)
-  const [payWith, setPayWith] = useState("KKUB"); // KKUB, THBK, or KUB(native)
+    // Anti-whale (percent of total supply). Represented in basis points (parts per 10,000).
+    bool public antiWhaleEnabled;
+    uint16 public maxTransferBP; // basis points (0 - 10000)
 
-  useEffect(() => {
-    if (window.ethereum) {
-      setProvider(window.ethereum);
-      window.ethereum.on && window.ethereum.on("accountsChanged", (accounts) => {
-        if (accounts.length) setAccount(accounts[0]);
-        else setAccount(null);
-      });
-      window.ethereum.on && window.ethereum.on("chainChanged", () => window.location.reload());
-    } else {
-      setStatus("No web3 wallet detected. Please install MetaMask or a compatible wallet.");
-    }
-  }, []);
+    // Tax (fee) on transfer (basis points of amount)
+    // Example: feeBasisPoints = 200 means 2.00% fee on transfers
+    uint16 public feeBasisPoints; // 0 - 10000
+    // Split of fee: burn and treasury; represented in basis points relative to fee (0 - 10000)
+    // burnBP + treasuryBP must == 10000 when feeBasisPoints > 0 (or you can allow partial by meaning)
+    uint16 public feeBurnBP; // share of fee to burn (parts per 10,000 of the fee)
+    uint16 public feeTreasuryBP; // share of fee to treasury (parts per 10,000 of the fee)
+    address public treasury; // treasury address that receives fee portion
 
-  useEffect(() => {
-    if (provider && account) fetchBalances();
-  }, [provider, account]);
+    // fee-excluded addresses
+    mapping(address => bool) private _isExcludedFromFee;
 
-  async function connectWallet() {
-    try {
-      const accounts = await provider.request({ method: "eth_requestAccounts" });
-      setAccount(accounts[0]);
-      setStatus("Wallet connected: " + accounts[0]);
-    } catch (e) {
-      console.error(e);
-      setStatus("Connection rejected or failed.");
-    }
-  }
+    // Events
+    event BlacklistUpdated(address indexed account, bool isBlacklisted);
+    event AntiWhaleUpdated(bool enabled, uint16 maxTransferBP);
+    event FeeUpdated(uint16 feeBP, uint16 burnBP, uint16 treasuryBP, address treasury);
+    event ExcludeFromFee(address indexed account, bool excluded);
+    event RoleGrantedByOwner(bytes32 indexed role, address indexed account);
 
-  async function fetchBalances() {
-    try {
-      // use ethers.js-like calls via provider.request (we avoid adding external deps here)
-      // Get native balance
-      const balanceHex = await provider.request({ method: "eth_getBalance", params: [account, "latest"] });
-      const balanceBN = BigInt(balanceHex);
-      // convert to human readable (18 decimals assumed)
-      const human = Number(balanceBN) / 1e18;
-      setNativeBalance(human);
+    uint8 private constant _DECIMALS = 18;
 
-      // For ERC20 balances, call balanceOf and decimals via eth_call
-      const metas = {};
-      const balances = {};
-      for (const t of CONFIG.TOKENS) {
-        try {
-          // get decimals
-          const decimalsData = await provider.request({
-            method: "eth_call",
-            params: [{ to: t.address, data: encodeFunctionCall("decimals()") }, "latest"]
-          });
-          const decimals = Number(hexToNumber(decimalsData));
+    constructor(
+        string memory name_,
+        string memory symbol_,
+        uint256 initialSupply_
+    ) ERC20(name_, symbol_) ERC20Permit(name_) {
+        // grant DEFAULT_ADMIN_ROLE to deployer
+        _setupRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _setupRole(MINTER_ROLE, msg.sender);
+        _setupRole(PAUSER_ROLE, msg.sender);
+        _setupRole(SNAPSHOT_ROLE, msg.sender);
 
-          const symbolData = await provider.request({
-            method: "eth_call",
-            params: [{ to: t.address, data: encodeFunctionCall("symbol()") }, "latest"]
-          });
-          const symbol = hexToUtf8(symbolData);
-
-          const balData = await provider.request({
-            method: "eth_call",
-            params: [{ to: t.address, data: encodeFunctionCall("balanceOf(address)", [account]) }, "latest"]
-          });
-          const bal = BigInt(hexToNumber(balData));
-          const humanBal = Number(bal) / Math.pow(10, decimals);
-
-          metas[t.key] = { address: t.address, decimals, symbol };
-          balances[t.key] = humanBal;
-        } catch (err) {
-          console.warn("ERC20 fetch failed for", t.address, err);
-          metas[t.key] = { address: t.address };
-          balances[t.key] = null;
+        // mint initial supply to deployer
+        if (initialSupply_ > 0) {
+            _mint(msg.sender, initialSupply_);
         }
-      }
-      setTokensMeta(metas);
-      setTokenBalances(balances);
-      setStatus("Balances updated.");
-    } catch (err) {
-      console.error(err);
-      setStatus("Failed to fetch balances: " + (err.message || err));
+
+        // defaults
+        antiWhaleEnabled = false;
+        maxTransferBP = 0;
+
+        feeBasisPoints = 0;
+        feeBurnBP = 0;
+        feeTreasuryBP = 0;
+        treasury = msg.sender;
+
+        // exclude owner and contract and zero address from fees
+        _isExcludedFromFee[msg.sender] = true;
+        _isExcludedFromFee[address(this)] = true;
+        _isExcludedFromFee[address(0)] = true;
     }
-  }
 
-  // Build a very small ABI encoder for trivial function calls (no external libs)
-  function encodeFunctionCall(signature, params = []) {
-    // support: decimals(), symbol(), balanceOf(address)
-    // Precomputed selectors for common signatures
-    const selectors = {
-      "decimals()": "0x313ce567",
-      "symbol()": "0x95d89b41",
-      "balanceOf(address)": "0x70a08231",
-      "transfer(address,uint256)": "0xa9059cbb"
-    };
-    const sel = selectors[signature];
-    if (!sel) return "0x";
-    if (signature === "decimals()" || signature === "symbol()") return sel;
-    if (signature === "balanceOf(address)") {
-      const addr = params[0].replace(/^0x/, "").padStart(64, "0");
-      return sel + addr;
+    // ---------- Standard overrides ----------
+    function decimals() public pure override returns (uint8) {
+        return _DECIMALS;
     }
-    if (signature === "transfer(address,uint256)") {
-      const to = params[0].replace(/^0x/, "").padStart(64, "0");
-      const amount = BigInt(params[1]).toString(16).padStart(64, "0");
-      return sel + to + amount;
+
+    // ---------- Owner convenience: grant role ----------
+    function grantRoleTo(address account, bytes32 role) external onlyOwner {
+        grantRole(role, account);
+        emit RoleGrantedByOwner(role, account);
     }
-    return sel;
-  }
 
-  function hexToNumber(hex) {
-    if (!hex) return 0;
-    return BigInt(hex).toString();
-  }
-
-  function hexToUtf8(hex) {
-    if (!hex || hex === "0x") return "";
-    // remove 0x and trailing zeros
-    const cleaned = hex.replace(/^0x/, "");
-    let str = "";
-    for (let i = 0; i < cleaned.length; i += 2) {
-      const byte = parseInt(cleaned.substr(i, 2), 16);
-      if (byte === 0) break;
-      str += String.fromCharCode(byte);
+    // ---------- Mint ----------
+    function mint(address to, uint256 amount) external {
+        require(hasRole(MINTER_ROLE, msg.sender) || owner() == msg.sender, "Not minter nor owner");
+        _mint(to, amount);
     }
-    return str;
-  }
 
-  function toWei(amount, decimals = 18) {
-    // amount is a decimal number (float or int)
-    const parts = amount.toString().split(".");
-    const whole = BigInt(parts[0] || "0");
-    const frac = (parts[1] || "").padEnd(decimals, "0").slice(0, decimals);
-    return whole * BigInt(10 ** decimals) + BigInt(frac || 0);
-  }
-
-  async function pay() {
-    if (!provider || !account) return setStatus("Please connect wallet first.");
-    const totalTHB = pricePerTicket * quantity;
-    setStatus(`Preparing payment: ${quantity} ticket(s) — total ${totalTHB} THB — paying with ${payWith}`);
-
-    try {
-      if (payWith === "KUB") {
-        // native transfer to receiver (value in wei)
-        // NOTE: you must decide mapping between THB price and KUB amount off-chain or via oracle
-        // Here we just ask for a manual input of KUB amount by converting with a placeholder rate.
-        const kubAmount = prompt("Enter amount of KUB to send for this purchase (e.g. 0.1):");
-        if (!kubAmount) return setStatus("Payment cancelled.");
-        const wei = '0x' + toWei(kubAmount, 18).toString(16);
-        const tx = await provider.request({
-          method: "eth_sendTransaction",
-          params: [{ from: account, to: CONFIG.PAYMENT_RECEIVER, value: wei }]
-        });
-        setStatus("Transaction submitted: " + tx);
-      } else {
-        const token = CONFIG.TOKENS.find(t => t.key === payWith);
-        if (!token) return setStatus("Token not configured.");
-        const meta = tokensMeta[payWith];
-        const decimals = (meta && meta.decimals) || 18;
-        // Convert price->token amount: here we prompt user or use a placeholder conversion
-        const tokenAmount = prompt(`Enter amount of ${payWith} to send for this purchase (e.g. 1.5):`);
-        if (!tokenAmount) return setStatus("Payment cancelled.");
-        const amountWei = toWei(tokenAmount, decimals).toString(16).padStart(64, "0");
-        const data = encodeFunctionCall("transfer(address,uint256)", [CONFIG.PAYMENT_RECEIVER, '0x' + BigInt('0x' + BigInt(toWei(tokenAmount, decimals)).toString(16)).toString(16)]);
-        // Construct raw transfer via eth_sendTransaction
-        const tx = await provider.request({
-          method: "eth_sendTransaction",
-          params: [{ from: account, to: token.address, data }]
-        });
-        setStatus("ERC20 transfer submitted: " + tx);
-      }
-    } catch (err) {
-      console.error(err);
-      setStatus("Payment failed: " + (err.message || err));
+    // ---------- Pause ----------
+    function pause() external {
+        require(hasRole(PAUSER_ROLE, msg.sender) || owner() == msg.sender, "Not pauser nor owner");
+        _pause();
     }
-  }
 
-  return (
-    <div className="max-w-3xl mx-auto p-6">
-      <h1 className="text-2xl font-bold mb-2">KUB Lottery — Web (ทดลอง)</h1>
-      <p className="mb-4 text-sm text-gray-600">เชื่อมต่อกระเป๋าเพื่อดูยอดเงินและจ่ายด้วย KUB / KKUB / THBK. <span className="font-semibold">โปรดอ่านข้อควรระวังก่อนใช้</span>.</p>
+    function unpause() external {
+        require(hasRole(PAUSER_ROLE, msg.sender) || owner() == msg.sender, "Not pauser nor owner");
+        _unpause();
+    }
 
-      <div className="mb-4">
-        {!account ? (
-          <button className="px-4 py-2 rounded bg-blue-600 text-white" onClick={connectWallet}>Connect Wallet</button>
-        ) : (
-          <div>
-            <div className="text-sm">Account: <span className="font-mono">{account}</span></div>
-            <div className="text-sm">KUB (native) balance: {nativeBalance ?? "—"}</div>
-            <div className="text-sm">KKUB balance: {tokenBalances.KKUB ?? "—"}</div>
-            <div className="text-sm">THBK balance: {tokenBalances.THBK ?? "—"}</div>
-            <button className="mt-2 px-3 py-1 border rounded" onClick={fetchBalances}>Refresh balances</button>
-          </div>
-        )}
-      </div>
+    // ---------- Snapshot ----------
+    function snapshot() external returns (uint256) {
+        require(hasRole(SNAPSHOT_ROLE, msg.sender) || owner() == msg.sender, "Not snapshot role nor owner");
+        return _snapshot();
+    }
 
-      <div className="bg-white p-4 rounded shadow mb-4">
-        <h2 className="font-semibold mb-2">สั่งซื้อลอตเตอรี่ (ตัวอย่าง UI)</h2>
-        <div className="grid grid-cols-2 gap-2">
-          <label className="text-sm">หมายเลข (6 หลัก)</label>
-          <input className="border rounded p-1" value={ticketNumber} onChange={e => setTicketNumber(e.target.value)} />
+    // ---------- Blacklist ----------
+    function setBlacklist(address account, bool value) external onlyOwner {
+        _blacklisted[account] = value;
+        emit BlacklistUpdated(account, value);
+    }
 
-          <label className="text-sm">จำนวน (ชุด)</label>
-          <input type="number" className="border rounded p-1" value={quantity} onChange={e => setQuantity(Number(e.target.value))} />
+    function isBlacklisted(address account) external view returns (bool) {
+        return _blacklisted[account];
+    }
 
-          <label className="text-sm">ราคา/ชุด (THB)</label>
-          <input type="number" className="border rounded p-1" value={pricePerTicket} onChange={e => setPricePerTicket(Number(e.target.value))} />
+    // ---------- Anti-whale ----------
+    function setAntiWhale(bool enabled, uint16 maxBP) external onlyOwner {
+        require(maxBP <= 10000, "maxBP > 10000");
+        antiWhaleEnabled = enabled;
+        maxTransferBP = maxBP;
+        emit AntiWhaleUpdated(enabled, maxBP);
+    }
 
-          <label className="text-sm">ชำระด้วย</label>
-          <select className="border rounded p-1" value={payWith} onChange={e => setPayWith(e.target.value)}>
-            <option value="KKUB">KKUB (token)</option>
-            <option value="THBK">THBK (token)</option>
-            <option value="KUB">KUB (native)</option>
-          </select>
-        </div>
-        <div className="mt-3">
-          <div className="text-sm">ยอดรวม: <strong>{pricePerTicket * quantity} THB</strong></div>
-          <div className="text-xs text-gray-500">หมายเหตุ: ต้องแปลง THB → สกุลเงินดิจิทัล (KUB/KKUB/THBK) โดยระบบรับชำระ (หรือตั้งอัตรา) ภายนอก</div>
-          <button className="mt-2 px-4 py-2 bg-green-600 text-white rounded" onClick={pay}>Pay / ส่งคำสั่งชำระ</button>
-        </div>
-      </div>
+    // ---------- Fee configuration ----------
+    /// @notice Set transfer fee and split. feeBP = total fee in basis points (0-10000).
+    /// burnBP + treasuryBP must <= 10000. If sum < 10000, remainder stays in contract (can be withdrawn).
+    function setFeeConfig(uint16 feeBP, uint16 burnBP, uint16 treasuryBP, address treasuryAddr) external onlyOwner {
+        require(feeBP <= 10000, "feeBP>10000");
+        require(burnBP <= 10000 && treasuryBP <= 10000, "split>10000");
+        // optionally require burnBP + treasuryBP == 10000 or <=10000
+        require(burnBP + treasuryBP <= 10000, "split sum>10000");
+        feeBasisPoints = feeBP;
+        feeBurnBP = burnBP;
+        feeTreasuryBP = treasuryBP;
+        treasury = treasuryAddr;
+        emit FeeUpdated(feeBP, burnBP, treasuryBP, treasuryAddr);
+    }
 
-      <div className="text-sm text-gray-600">Status: {status}</div>
+    function excludeFromFee(address account, bool excluded) external onlyOwner {
+        _isExcludedFromFee[account] = excluded;
+        emit ExcludeFromFee(account, excluded);
+    }
 
-      <div className="mt-6 text-xs text-red-600">
-        <strong>ข้อควรระวังทางกฎหมายและความปลอดภัย:</strong>
-        <ul className="list-disc ml-5">
-          <li>โค้ดนี้เป็นเพียงตัวอย่างการรับชำระด้วยกระเป๋าเว็บ3 โปรดตรวจสอบข้อกฎหมายก่อนใช้งานจริง</li>
-          <li>อย่าเก็บคีย์ส่วนตัวในหน้าเว็บสาธารณะ และตรวจสอบที่อยู่รับเงินก่อนใช้งาน</li>
-          <li>การซื้อสลากกินแบ่งรัฐบาลต้องทำผ่านผู้ขายที่ได้รับอนุญาต หากต้องการเชื่อมต่อกับระบบจำหน่ายจริง ให้เตรียม API และสัญญาณยืนยันการชำระเงินชัดเจน</li>
-        </ul>
-      </div>
+    function isExcludedFromFee(address account) external view returns (bool) {
+        return _isExcludedFromFee[account];
+    }
 
-      <div className="mt-6 text-xs text-gray-500">
-        <strong>README สั้น:</strong>
-        <ol className="list-decimal ml-5">
-          <li>แก้ CONFIG.TOKENS และ CONFIG.PAYMENT_RECEIVER ให้เป็นค่าจริง</li>
-          <li>ติดตั้งเป็นโปรเจค React (create-react-app / Vite) แล้ววาง component นี้เป็นหน้า App</li>
-          <li>เชื่อม Tailwind CSS ตามที่ต้องการ และ deploy บน GitHub Pages / Vercel / Netlify</li>
-        </ol>
-      </div>
-    </div>
-  );
+    // ---------- Internal transfer with fee & checks ----------
+    function _transfer(address sender, address recipient, uint256 amount) internal override {
+        require(!paused(), "ERC20Pausable: token transfer while paused");
+        require(!_blacklisted[sender], "Sender blacklisted");
+        require(!_blacklisted[recipient], "Recipient blacklisted");
+
+        // anti-whale check (applies only on real transfers)
+        if (antiWhaleEnabled && sender != address(0) && recipient != address(0)) {
+            uint256 supply = totalSupply();
+            if (supply > 0 && maxTransferBP > 0) {
+                uint256 maxAllowed = (supply * uint256(maxTransferBP)) / 10000;
+                require(amount <= maxAllowed, "Transfer exceeds anti-whale limit");
+            }
+        }
+
+        // fee logic
+        if (feeBasisPoints == 0 || _isExcludedFromFee[sender] || _isExcludedFromFee[recipient]) {
+            super._transfer(sender, recipient, amount);
+            return;
+        }
+
+        // calculate total fee
+        uint256 feeTotal = (amount * uint256(feeBasisPoints)) / 10000;
+        uint256 amountAfterFee = amount - feeTotal;
+
+        // calculate burn portion
+        uint256 burnAmount = 0;
+        uint256 treasuryAmount = 0;
+        uint256 remainderToContract = 0;
+
+        if (feeTotal > 0) {
+            if (feeBurnBP > 0) {
+                burnAmount = (feeTotal * uint256(feeBurnBP)) / 10000;
+            }
+            if (feeTreasuryBP > 0) {
+                treasuryAmount = (feeTotal * uint256(feeTreasuryBP)) / 10000;
+            }
+            uint256 distributed = burnAmount + treasuryAmount;
+            if (distributed < feeTotal) {
+                remainderToContract = feeTotal - distributed;
+            }
+        }
+
+        // transfer amountAfterFee to recipient
+        super._transfer(sender, recipient, amountAfterFee);
+
+        // handle treasury portion (transfer to treasury)
+        if (treasuryAmount > 0) {
+            super._transfer(sender, treasury, treasuryAmount);
+        }
+
+        // burn portion (burn from sender)
+        if (burnAmount > 0) {
+            // burn reduces totalSupply; use _burn which requires sender balance already decreased by transfer above? 
+            // We must burn from sender, but we already transferred amountAfterFee and other parts, so burn directly:
+            // Because the fee tokens are still in sender's balance (we haven't moved them), do burn by transferring fee portion from sender to address(0)
+            // To avoid double-subtracting, do super._transfer(sender, address(this), feeTotal) and then burn from contract or do direct _burn on sender.
+            // Simpler: first transfer burnAmount to address(0) via _burn on sender:
+            _burn(sender, burnAmount);
+        }
+
+        // remainder (if any) stored in contract
+        if (remainderToContract > 0) {
+            super._transfer(sender, address(this), remainderToContract);
+        }
+
+        // Note: treasuryAmount already moved to treasury, burnAmount burned, remainder in contract
+    }
+
+    // ---------- Withdraw tokens accidentally sent to contract or accumulated remainder ----------
+    function withdrawERC20(address tokenAddr, address to, uint256 amount) external onlyOwner {
+        require(to != address(0), "zero address");
+        IERC20 token = IERC20(tokenAddr);
+        require(token.transfer(to, amount), "transfer failed");
+    }
+
+    // ---------- Multiple inheritance overrides required for Votes, Snapshot ----------
+    function _afterTokenTransfer(address from, address to, uint256 amount)
+        internal
+        override(ERC20, ERC20Votes)
+    {
+        super._afterTokenTransfer(from, to, amount);
+    }
+
+    function _mint(address to, uint256 amount)
+        internal
+        override(ERC20, ERC20Votes, ERC20Snapshot)
+    {
+        super._mint(to, amount);
+    }
+
+    function _burn(address account, uint256 amount)
+        internal
+        override(ERC20, ERC20Votes, ERC20Snapshot)
+    {
+        super._burn(account, amount);
+    }
 }
